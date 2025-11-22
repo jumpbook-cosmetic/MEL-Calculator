@@ -35,7 +35,7 @@ st.markdown("""
 with st.sidebar:
     st.header("⚙️ 시뮬레이션 옵션")
     n_trials = st.number_input("시뮬레이션 횟수 (N)", value=10000, step=1000)
-    process_noise = st.slider("공정 변동성 (Noise %)", 0.0, 5.0, 1.0) / 100
+    process_noise = st.slider("공정 변동성 (Noise %)", 0.0, 5.0, 1.0, help="분석 오차 및 자연 변동 반영") / 100
 
 # ---------------------------------------------------------
 # 3. 데이터 입력 화면
@@ -48,7 +48,7 @@ with col_input:
     
     # 1) MEL 헤드 분자량
     mw_head_core = st.number_input(
-        "1) MEL Head 분자량 (g/mol)", 
+        "MEL Head 분자량 (g/mol)", 
         value=300.3, 
         step=0.1,
         help="Acetylation이 되지 않은 순수 Sugar Core (Mannosylerythritol)의 분자량"
@@ -59,8 +59,8 @@ with col_input:
     # 2) Di/Tri 비율
     st.write("**2) MEL Type 비율 (Di vs Tri)**")
     c1, c2 = st.columns(2)
-    ratio_di = c1.number_input("Di-MEL 비율 (%)", value=70.0, step=1.0)
-    ratio_tri = c2.number_input("Tri-MEL 비율 (%)", value=30.0, step=1.0)
+    ratio_di = c1.number_input("Di-MEL 비율 (%)", value=100.0, step=1.0) # 기본값 변경
+    ratio_tri = c2.number_input("Tri-MEL 비율 (%)", value=0.0, step=1.0) # 기본값 변경
     
     if abs(ratio_di + ratio_tri - 100.0) > 0.1:
         st.error(f"합계가 {ratio_di + ratio_tri}% 입니다. 100%로 맞춰주세요.")
@@ -132,7 +132,7 @@ with col_result:
                    (total_mol_fa > 0)
 
     if btn_run and valid_ratios:
-        with st.spinner("가상 합성 중... (Ester Linkage 계산 적용)"):
+        with st.spinner("가상 합성 중..."):
             
             # [1] 확률 분포 준비
             fa_probs = edited_fa_df["Mol_Ratio"].values / total_mol_fa
@@ -142,16 +142,18 @@ with col_result:
             long_chain_indices = [i for i, name in enumerate(fa_names) 
                                   if name.startswith("C18") or name.startswith("C20") or name.startswith("C22")]
             
-            if len(long_chain_indices) > 0:
-                long_chain_probs = fa_probs[long_chain_indices]
-                if long_chain_probs.sum() > 0:
-                    long_chain_probs = long_chain_probs / long_chain_probs.sum()
+            # [수정됨] Tri-MEL 비율이 있을 때만 C18 유효성 검사 수행
+            if ratio_tri > 0:
+                if len(long_chain_indices) > 0:
+                    long_chain_probs = fa_probs[long_chain_indices]
+                    if long_chain_probs.sum() > 0:
+                        long_chain_probs = long_chain_probs / long_chain_probs.sum()
+                    else:
+                        st.error("Tri-MEL 비율이 설정되었으나, C18 이상 지방산의 함량이 0%입니다. R3에 결합할 지방산이 필요합니다.")
+                        st.stop()
                 else:
-                    st.error("Tri-MEL을 선택했는데 C18 이상 지방산의 비율이 0%입니다.")
+                    st.error("Tri-MEL 비율이 설정되었으나, 입력된 지방산 목록에 C18 이상인 지방산이 없습니다.")
                     st.stop()
-            elif ratio_tri > 0:
-                st.error("Tri-MEL 비율이 존재하는데 C18 이상 지방산이 목록에 없습니다.")
-                st.stop()
 
             # [2] 몬테카를로 샘플링
             struct_choices = np.random.choice(['Di', 'Tri'], n_trials, p=[ratio_di/100, ratio_tri/100])
@@ -168,7 +170,9 @@ with col_result:
             r3_names_log = np.full(n_trials, "-", dtype=object) 
             
             tri_indices = np.where(struct_choices == 'Tri')[0]
-            if len(tri_indices) > 0:
+            
+            # Tri-MEL이 존재하는 경우에만 R3 샘플링 수행
+            if len(tri_indices) > 0 and ratio_tri > 0:
                 r3_local_idx = np.random.choice(long_chain_indices, len(tri_indices), p=long_chain_probs)
                 r3_mw[tri_indices] = np.array([ACYL_MW_DB[fa_names[i]] for i in r3_local_idx])
                 r3_names_log[tri_indices] = fa_names[r3_local_idx]
@@ -184,7 +188,7 @@ with col_result:
             
             sim_hlb = 20 * mw_head_total / (mw_head_total + mw_tail_total)
             
-            # [4] 결과 시각화 (수정된 부분: 0.5 단위 분포)
+            # [4] 결과 시각화
             st.success("✅ 시뮬레이션 완료")
             
             m1, m2, m3 = st.columns(3)
@@ -192,21 +196,14 @@ with col_result:
             m2.metric("HLB 범위 (95%)", f"{np.percentile(sim_hlb, 2.5):.2f} ~ {np.percentile(sim_hlb, 97.5):.2f}")
             m3.metric("표준편차", f"{sim_hlb.std():.3f}")
             
-            # --- 0.5 단위 그래프 그리기 ---
-            # 0부터 20까지 0.5 간격으로 구간 생성
+            # --- 0.5 단위 그래프 ---
             bins = np.arange(0, 20.5, 0.5) 
-            
-            # 라벨 생성 (예: "10.0~10.5")
             labels = [f"{b:.1f}~{b+0.5:.1f}" for b in bins[:-1]]
             
-            # 데이터프레임 변환 및 구간 할당
             hist_df = pd.DataFrame(sim_hlb, columns=["HLB"])
             hist_df['Range'] = pd.cut(hist_df['HLB'], bins=bins, labels=labels, right=False)
-            
-            # 비율(%)로 집계
             dist_data = hist_df['Range'].value_counts(normalize=True).sort_index() * 100
             
-            # 차트 표시 (Y축 이름 변경)
             st.markdown("##### HLB 분포 (0.5 단위, %)")
             st.bar_chart(dist_data)
             
